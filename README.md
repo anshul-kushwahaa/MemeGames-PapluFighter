@@ -31,7 +31,8 @@ Keyboard: A/D or arrows move, W jump, S block, J punch, K kick, L blast.
 | Volcano | 13–16 | Inferno (armor, blasts, slam) |
 | Shadow Temple | 17–20 | Shadow King (everything) |
 
-Win a level to unlock the next. Stars depend on the health you have left.
+All levels are open from the start. Stars depend on the health you have left.
+Winning level 20 shows the champion screen and then restarts from the splash screen.
 
 ## Where to change things
 
@@ -42,7 +43,9 @@ Win a level to unlock the next. Stars depend on the health you have left.
 | `game/Match.kt` | Fight rules, hits, physics |
 | `game/Ai.kt` | Enemy behaviour |
 | `ui/StickmanRenderer.kt` | Stickman poses and weapons |
-| `ui/Backgrounds.kt` | World scenery |
+| `ui/Backgrounds.kt` | World scenery and weather timing |
+| `ui/Outfits.kt` | Clothes for Paplu and each enemy |
+| `ui/Poses.kt` | Body poses and the menu routines |
 | `ui/GameView.kt` | Menus, HUD and touch controls |
 
 Paths are under `app/src/main/java/com/paplu/fighter/`.

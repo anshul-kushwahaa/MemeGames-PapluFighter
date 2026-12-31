@@ -4,8 +4,10 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.os.Build
 import android.os.SystemClock
@@ -27,7 +29,7 @@ import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.sin
 
-private enum class Screen { MENU, LEVELS, HELP, FIGHT, PAUSE, RESULT }
+private enum class Screen { SPLASH, ENDING, MENU, LEVELS, HELP, FIGHT, PAUSE, RESULT }
 
 private enum class Pad(val label: String) {
     LEFT("◀"), RIGHT("▶"), JUMP("▲"), PUNCH("PUNCH"), KICK("KICK"), BLOCK("BLOCK"), BLAST("BLAST")
@@ -38,6 +40,9 @@ private class Button(val rect: RectF, val label: String, val enabled: Boolean, v
 private const val FLOOR = 560f
 private const val TICK_MS = 1000.0 / TICKS_PER_SECOND
 private const val PLAYER_COLOR = 0xFF29B6F6.toInt()
+private const val SPLASH_TICKS = 170
+private const val IDLE_TICKS = 5 * TICKS_PER_SECOND
+private const val ENDING_TICKS = 12 * TICKS_PER_SECOND
 
 /** The whole game is drawn here, in a coordinate space at least 1280 x 720. */
 class GameView(context: Context) : View(context) {
@@ -46,10 +51,22 @@ class GameView(context: Context) : View(context) {
     private val backgrounds = Backgrounds()
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
-    private var screen = Screen.MENU
+    private var screen = Screen.SPLASH
+    /** Ticks spent on the current splash or ending screen. */
+    private var screenTime = 0
+    /** Ticks since the menu was last touched, and which routine comes next. */
+    private var idleTicks = 0
+    private var routineIndex = 0
+    /** Ticks of the current fight; drives the weather. */
+    private var fightTime = 0
     private var match: Match? = null
-    private var playerArt = StickmanRenderer(PLAYER_COLOR)
-    private var enemyArt = StickmanRenderer(Color.GRAY)
+    private var playerArt = StickmanRenderer(Outfits.paplu)
+    private var enemyArt = StickmanRenderer(Outfits.enemy(1))
+    private val hero = StickmanRenderer(Outfits.paplu)
+    private val sunset = LinearGradient(
+        0f, 0f, 0f, 720f,
+        intArrayOf(0xFF2A0E3A.toInt(), 0xFF8E2A3C.toInt(), 0xFFE8772E.toInt()), null, Shader.TileMode.CLAMP,
+    )
 
     // Screen-to-game mapping.
     private var scale = 1f
@@ -80,6 +97,7 @@ class GameView(context: Context) : View(context) {
         keys.clear()
         tapped.clear()
         lastFrame = 0L
+        sounds.rain(false)
         invalidate()
     }
 
@@ -88,10 +106,11 @@ class GameView(context: Context) : View(context) {
     /** Returns false when the app should close. */
     fun handleBack(): Boolean {
         when (screen) {
-            Screen.MENU -> return false
+            Screen.MENU, Screen.SPLASH -> return false
+            Screen.ENDING -> restartGame()
             Screen.FIGHT -> screen = Screen.PAUSE
             Screen.PAUSE -> screen = Screen.FIGHT
-            Screen.LEVELS, Screen.HELP -> screen = Screen.MENU
+            Screen.LEVELS, Screen.HELP -> open(Screen.MENU)
             Screen.RESULT -> screen = Screen.LEVELS
         }
         invalidate()
@@ -136,9 +155,31 @@ class GameView(context: Context) : View(context) {
         }
     }
 
+    /** Changes screen and restarts its timers. */
+    private fun open(next: Screen) {
+        screen = next
+        screenTime = 0
+        idleTicks = 0
+    }
+
+    private fun restartGame() {
+        match = null
+        routineIndex = 0
+        open(Screen.SPLASH)
+    }
+
     private fun tick() {
+        screenTime++
+        when (screen) {
+            Screen.SPLASH -> if (screenTime >= SPLASH_TICKS) open(Screen.MENU)
+            Screen.ENDING -> if (screenTime >= ENDING_TICKS) restartGame()
+            Screen.MENU -> idleTicks++
+            else -> Unit
+        }
         val m = match ?: return
         if (screen != Screen.FIGHT) return
+        fightTime++
+        Weather.cue(m.level.world, fightTime)?.let(sounds::play)
         val fresh = tapped.toSet()
         tapped.clear()
         val down = held + keys
@@ -157,16 +198,18 @@ class GameView(context: Context) : View(context) {
         m.events.clear()
         if (m.phase == Phase.OVER && m.phaseTime >= 130) {
             if (m.playerWon) progress.record(m.level.number, m.stars)
-            screen = Screen.RESULT
             held = emptySet()
+            // Winning the last level ends the game.
+            if (m.playerWon && m.level.number == Levels.all.size) open(Screen.ENDING) else open(Screen.RESULT)
         }
     }
 
     private fun startLevel(number: Int) {
         val level = Levels.get(number)
         match = Match(level)
-        playerArt = StickmanRenderer(PLAYER_COLOR)
-        enemyArt = StickmanRenderer(level.enemyColor, level.boss)
+        playerArt = StickmanRenderer(Outfits.paplu)
+        enemyArt = StickmanRenderer(Outfits.enemy(number), level.boss)
+        fightTime = 0
         screen = Screen.FIGHT
         held = emptySet()
         tapped.clear()
@@ -185,6 +228,8 @@ class GameView(context: Context) : View(context) {
         val next = mutableListOf<Button>()
         val m = match
         when (screen) {
+            Screen.SPLASH -> drawSplash(canvas)
+            Screen.ENDING -> drawEnding(canvas, next)
             Screen.MENU -> drawMenu(canvas, next)
             Screen.LEVELS -> drawLevels(canvas, next)
             Screen.HELP -> drawHelp(canvas, next)
@@ -193,6 +238,7 @@ class GameView(context: Context) : View(context) {
             Screen.RESULT -> if (m != null) drawResult(canvas, m, next)
         }
         buttons = next
+        sounds.rain(screen == Screen.FIGHT && m?.level?.world == World.ROOFTOP)
         canvas.restore()
         postInvalidateOnAnimation()
     }
@@ -202,16 +248,111 @@ class GameView(context: Context) : View(context) {
         backgrounds.draw(canvas, world, w, h, FLOOR + h - 720f, time)
     }
 
+    private fun drawSplash(canvas: Canvas) {
+        backdrop(canvas)
+        val floor = h - 120f
+        val routine = Routine.all[1]
+        hero.drawPose(canvas, routine.poseAt(screenTime % routine.length), w / 2f, floor - 40f, 1, 1.35f, time, Face.ANGRY)
+        text(canvas, "PAPLU FIGHTER", w / 2f, 130f, 92f, 0xFFFFD54F.toInt())
+        text(canvas, "The dojo awaits", w / 2f, 180f, 30f, Color.WHITE)
+        val loaded = (screenTime / SPLASH_TICKS.toFloat()).coerceAtMost(1f)
+        panel(canvas, w / 2f - 260f, floor + 30f, w / 2f + 260f, floor + 48f, 9f, 0x66000000)
+        panel(canvas, w / 2f - 260f, floor + 30f, w / 2f - 260f + 520f * loaded, floor + 48f, 9f, 0xFFFF9800.toInt())
+        text(canvas, "Loading…  ${(loaded * 100).toInt()}%", w / 2f, floor + 82f, 24f, Color.WHITE)
+    }
+
     private fun drawMenu(canvas: Canvas, out: MutableList<Button>) {
-        drawScenery(canvas, World.TEMPLE)
-        text(canvas, "PAPLU FIGHTER", w / 2f, 170f, 96f, Color.WHITE)
-        text(canvas, "Stickman combat • 20 levels", w / 2f, 225f, 34f, 0xFFFFD54F.toInt())
-        button(canvas, out, w / 2f, 330f, 340f, 84f, "PLAY") { screen = Screen.LEVELS }
-        button(canvas, out, w / 2f, 432f, 340f, 84f, "HOW TO PLAY") { screen = Screen.HELP }
-        button(canvas, out, w / 2f, 534f, 340f, 84f, if (progress.soundOn) "SOUND: ON" else "SOUND: OFF") {
+        backdrop(canvas)
+        val left = w / 2f - 390f
+        text(canvas, "PAPLU", left, 120f, 96f, 0xFFFFD54F.toInt())
+        text(canvas, "FIGHTER", left, 208f, 84f, Color.WHITE)
+        text(canvas, "Stickman combat • 20 levels", left, 254f, 28f, 0xFFFFCC80.toInt())
+        button(canvas, out, left, 345f, 370f, 100f, "▶  PLAY") { open(Screen.LEVELS) }
+        button(canvas, out, left, 458f, 370f, 82f, "HOW TO PLAY") { open(Screen.HELP) }
+        button(canvas, out, left, 554f, 370f, 82f, if (progress.soundOn) "SOUND: ON" else "SOUND: OFF") {
             progress.soundOn = !progress.soundOn
             sounds.enabled = progress.soundOn
         }
+        val stars = Levels.all.sumOf { progress.stars(it.number) }
+        text(canvas, "★ $stars / ${Levels.all.size * 3}", left, h - 50f, 30f, 0xFFFFCA28.toInt())
+
+        // Paplu shows off beside the buttons once the screen has been left alone.
+        val x = w / 2f + 250f
+        val floor = h - 90f
+        panel(canvas, x - 250f, floor - 4f, x + 250f, floor + 26f, 15f, 0x55FFC107)
+        var idle = idleTicks - IDLE_TICKS
+        var index = routineIndex
+        var pose = Poses.GUARD.mix(Poses.GUARD_BREATHE, sin(time * 0.08f) * 0.5f + 0.5f)
+        var title = "PAPLU"
+        var face = Face.HAPPY
+        if (idle >= 0) {
+            // Routines take turns, with a rest of the same length between them.
+            while (idle >= Routine.all[index % Routine.all.size].length + IDLE_TICKS) {
+                idle -= Routine.all[index % Routine.all.size].length + IDLE_TICKS
+                index++
+            }
+            val routine = Routine.all[index % Routine.all.size]
+            if (idle < routine.length) {
+                pose = routine.poseAt(idle)
+                title = routine.title
+                face = if (index % Routine.all.size < 2) Face.ANGRY else Face.CALM
+            }
+        }
+        hero.drawPose(canvas, pose, x, floor, -1, 1.75f, time, face)
+        text(canvas, title, x, floor + 66f, 28f, Color.WHITE)
+    }
+
+    private fun drawEnding(canvas: Canvas, out: MutableList<Button>) {
+        backdrop(canvas)
+        val routine = Routine.all[screenTime / 200 % 2]
+        val pose = if (screenTime < 150) Poses.WIN else routine.poseAt(screenTime % routine.length)
+        hero.drawPose(canvas, pose, w / 2f, h - 130f, 1, 1.5f, time, Face.HAPPY)
+        repeat(60) {
+            paint.style = Paint.Style.FILL
+            paint.color = Color.HSVToColor(floatArrayOf(it * 47f % 360f, 0.8f, 1f))
+            val x = (it * 137f + sin(time * 0.05f + it) * 30f).mod(w)
+            val y = (it * 89f + time * (2f + it % 3)).mod(h)
+            canvas.drawRect(x, y, x + 9f, y + 15f, paint)
+        }
+        text(canvas, "CHAMPION!", w / 2f, 130f, 100f, 0xFFFFD54F.toInt())
+        text(canvas, "Paplu has beaten all ${Levels.all.size} fighters", w / 2f, 185f, 32f, Color.WHITE)
+        val seconds = ((ENDING_TICKS - screenTime) / TICKS_PER_SECOND).coerceAtLeast(0) + 1
+        button(canvas, out, w / 2f, h - 60f, 420f, 74f, "PLAY AGAIN ($seconds)") { restartGame() }
+    }
+
+    /** Evening sky and temple silhouette behind the splash, menu and ending. */
+    private fun backdrop(canvas: Canvas) {
+        paint.style = Paint.Style.FILL
+        paint.color = Color.BLACK
+        paint.shader = sunset
+        canvas.drawRect(0f, 0f, w, h, paint)
+        paint.shader = null
+        paint.color = 0x33FFE082
+        canvas.drawCircle(w / 2f + 250f, h - 300f, 230f + sin(time * 0.03f) * 8f, paint)
+        canvas.drawCircle(w / 2f + 250f, h - 300f, 170f, paint)
+        paint.color = 0xFF1A0B14.toInt()
+        var x = 0f
+        var i = 0
+        while (x < w) {
+            val top = h - 150f - (i * 53 % 90)
+            canvas.drawRect(x, top, x + 130f, h, paint)
+            canvas.drawRect(x + 20f, top - 24f, x + 110f, top, paint)
+            x += 150f
+            i++
+        }
+        canvas.drawRect(0f, h - 90f, w, h, paint)
+        repeat(26) {
+            paint.color = 0x88FFAB40.toInt()
+            val px = (it * 211f + sin(time * 0.02f + it) * 40f).mod(w)
+            val py = h - (it * 97f + time * (0.6f + it % 3 * 0.3f)).mod(h)
+            canvas.drawCircle(px, py, 3f, paint)
+        }
+    }
+
+    private fun panel(canvas: Canvas, left: Float, top: Float, right: Float, bottom: Float, radius: Float, color: Int) {
+        paint.style = Paint.Style.FILL
+        paint.color = color
+        canvas.drawRoundRect(left, top, right, bottom, radius, radius, paint)
     }
 
     private fun drawHelp(canvas: Canvas, out: MutableList<Button>) {
@@ -226,10 +367,10 @@ class GameView(context: Context) : View(context) {
             "Jump, then PUNCH or KICK for a flying kick",
             "BLOCK: hold to take much less damage",
             "BLAST: fire energy when the blue bar is half full",
-            "Every 4th level is a boss. Win to unlock the next level.",
+            "Every 4th level is a boss. All levels are open.",
         )
         lines.forEachIndexed { i, line -> text(canvas, line, w / 2f, 165f + i * 52f, 32f, Color.WHITE) }
-        button(canvas, out, w / 2f, h - 80f, 260f, 76f, "BACK") { screen = Screen.MENU }
+        button(canvas, out, w / 2f, h - 80f, 260f, 76f, "BACK") { open(Screen.MENU) }
     }
 
     private fun drawLevels(canvas: Canvas, out: MutableList<Button>) {
@@ -254,11 +395,18 @@ class GameView(context: Context) : View(context) {
                 text(canvas, below, x, y + 32f, 24f, if (unlocked) 0xFFFFCA28.toInt() else Color.GRAY)
             }
         }
-        button(canvas, out, 110f, 60f, 160f, 68f, "BACK") { screen = Screen.MENU }
+        button(canvas, out, 110f, 60f, 160f, 68f, "BACK") { open(Screen.MENU) }
     }
 
     private fun drawWorld(canvas: Canvas, m: Match) {
-        drawScenery(canvas, m.level.world)
+        val world = m.level.world
+        canvas.save()
+        if (world == World.VOLCANO) {
+            // The earthquake shakes the whole arena, fighters included.
+            val quake = Weather.quake(fightTime)
+            canvas.translate(sin(fightTime * 2.3f) * 9f * quake, sin(fightTime * 3.1f) * 6f * quake)
+        }
+        backgrounds.draw(canvas, world, w, h, FLOOR + h - 720f, fightTime)
         val offsetX = (w - ARENA_WIDTH) / 2f
         val floor = FLOOR + h - 720f
         enemyArt.draw(canvas, m.enemy, floor, offsetX, time)
@@ -293,6 +441,8 @@ class GameView(context: Context) : View(context) {
                 canvas.drawLine(x + cos * inner, y + sin * inner, x + cos * outer, y + sin * outer, paint)
             }
         }
+        canvas.restore()
+        backgrounds.drawFront(canvas, world, w, h, fightTime)
     }
 
     private fun drawFight(canvas: Canvas, m: Match, out: MutableList<Button>) {
@@ -363,19 +513,14 @@ class GameView(context: Context) : View(context) {
         drawWorld(canvas, m)
         shade(canvas)
         val number = m.level.number
-        val last = number == Levels.all.size
-        val title = when {
-            !m.playerWon -> "YOU LOSE"
-            last -> "CHAMPION!"
-            else -> "YOU WIN!"
-        }
+        val title = if (m.playerWon) "YOU WIN!" else "YOU LOSE"
         text(canvas, title, w / 2f, 190f, 92f, if (m.playerWon) 0xFFFFD54F.toInt() else 0xFFFF5252.toInt())
         if (m.playerWon) {
             text(canvas, "★".repeat(m.stars) + "☆".repeat(3 - m.stars), w / 2f, 290f, 80f, 0xFFFFCA28.toInt())
         } else {
             text(canvas, "Tip: block, then punish the recovery", w / 2f, 280f, 34f, Color.WHITE)
         }
-        if (m.playerWon && !last) {
+        if (m.playerWon && number < Levels.all.size) {
             button(canvas, out, w / 2f, 370f, 360f, 84f, "NEXT LEVEL") { startLevel(number + 1) }
         }
         button(canvas, out, w / 2f, 470f, 360f, 84f, if (m.playerWon) "REPLAY" else "TRY AGAIN") { startLevel(number) }
@@ -482,6 +627,16 @@ class GameView(context: Context) : View(context) {
         fun gameY(i: Int) = (event.getY(i) - originY) / scale
         val action = event.actionMasked
         val index = event.actionIndex
+
+        if (screen == Screen.MENU) {
+            // Any touch sends Paplu back to his guard; the next show is a different routine.
+            if (idleTicks >= IDLE_TICKS) routineIndex++
+            idleTicks = 0
+        }
+        if (screen == Screen.SPLASH) {
+            if (action == MotionEvent.ACTION_UP) open(Screen.MENU)
+            return true
+        }
 
         if (screen == Screen.FIGHT) {
             val now = mutableSetOf<Pad>()

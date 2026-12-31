@@ -8,7 +8,7 @@ class Progress(context: Context) {
 
     fun stars(level: Int): Int = prefs.getInt("stars_$level", 0)
 
-    fun isUnlocked(level: Int): Boolean = level == 1 || stars(level - 1) > 0
+    fun isUnlocked(level: Int): Boolean = level in 1..20
 
     fun record(level: Int, stars: Int) {
         if (stars > stars(level)) prefs.edit().putInt("stars_$level", stars).apply()

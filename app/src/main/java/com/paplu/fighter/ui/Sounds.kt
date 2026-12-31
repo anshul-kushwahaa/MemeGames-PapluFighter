@@ -28,7 +28,29 @@ class Sounds(context: Context) {
     )
     private val clickId = pool.load(context, R.raw.click, 1)
 
+    private val byCue = mapOf(
+        Cue.WIND to pool.load(context, R.raw.wind, 1),
+        Cue.SHUTTER to pool.load(context, R.raw.shutter, 1),
+        Cue.THUNDER to pool.load(context, R.raw.thunder, 1),
+        Cue.RUMBLE to pool.load(context, R.raw.rumble, 1),
+    )
+    private val rainId = pool.load(context, R.raw.rain, 1)
+    private var rainStream = 0
+
     var enabled = true
+
+    fun play(cue: Cue) = play(byCue.getValue(cue))
+
+    /** Starts or stops the looping rain. Safe to call every frame. */
+    fun rain(on: Boolean) {
+        val wanted = on && enabled
+        if (wanted && rainStream == 0) {
+            rainStream = pool.play(rainId, 0.8f, 0.8f, 2, -1, 1f)
+        } else if (!wanted && rainStream != 0) {
+            pool.stop(rainStream)
+            rainStream = 0
+        }
+    }
 
     fun play(event: Event) = play(byEvent.getValue(event))
 
